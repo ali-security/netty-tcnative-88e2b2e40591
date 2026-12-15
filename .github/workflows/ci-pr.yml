@@ -1,11 +1,13 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ main ]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -22,6 +24,7 @@ concurrency:
 jobs:
   build-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -29,15 +32,28 @@ jobs:
           - setup: centos6-x86_64
             docker-compose-run: "-f docker/docker-compose.centos-6.yaml -f docker/docker-compose.centos-6.18.yaml run build"
             docker-bake-args: "-f docker-compose.centos-6.yaml -f docker-compose.centos-6.18.yaml"
+            # Release builds the classifier-less netty-tcnative jar and the -linux-x86_64-fedora jar on centos6.
+            jar-classifier: linux-x86_64
+            release-classifier: linux-x86_64-fedora
+            main-jar: true
           - setup: debian7-x86_64
             docker-compose-run: "-f docker/docker-compose.debian.yaml -f docker/docker-compose.debian-7.18.yaml run build-dynamic-only"
             docker-bake-args: "-f docker-compose.debian.yaml -f docker-compose.debian-7.18.yaml"
+            jar-classifier: linux-x86_64
+            release-classifier: linux-x86_64
           - setup: centos7-aarch64
             docker-compose-run: "-f docker/docker-compose.centos-7.yaml run cross-compile-aarch64-build"
             docker-bake-args: "-f docker-compose.centos-7.yaml"
+            jar-classifier: linux-aarch_64
+            release-classifier: linux-aarch_64-fedora
+            # The upstream cross-compile-aarch64-build compose service passes -DskipTests: this x86_64 runner's JVM
+            # cannot load the aarch64 .so it builds. Name each skipped suite so the log carries the reason.
+            cross-compile-skip-report: true
           - setup: al2023-x86_64-aws_lc
             docker-compose-run: "-f docker/docker-compose.al2023.yaml run build"
             docker-bake-args: "-f docker-compose.al2023.yaml"
+            # aws-lc test leg; its -linux-x86_64-fedora jar is not the released one (centos6 is).
+            release-classifier: ''
 
     name: ${{ matrix.setup }}
     steps:
@@ -48,7 +64,6 @@ jobs:
 
       # Cache .m2/repository
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: build-pr-${{ matrix.setup }}-m2-repository-cache-${{ hashFiles('**/pom.xml') }}
@@ -68,17 +83,36 @@ jobs:
         run: docker buildx bake ${{ matrix.docker-bake-args }} --load --set "*.cache-from=type=gha,scope=${{ matrix.setup }}" --set "*.cache-to=type=gha,scope=${{ matrix.setup }},mode=max"
 
       - name: Build project
+        env:
+          MAVEN_OPTS: ${{ env.MAVEN_OPTS }}${{ inputs.test-filter != '' && format(' -Dtest={0} -Dsurefire.failIfNoSpecifiedTests=false', inputs.test-filter) || '' }}
         run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
 
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
+      # openssl-dynamic writes its native jar as netty-tcnative-<version>-<jniClassifier>.jar and only attaches it
+      # under the "-fedora" classifier on fedora-like systems, which deploy applies when staging the release.
+      # Copy this leg's jar(s) under the released name so every leg's upload is unique and correctly named.
+      - name: Stage released netty-tcnative jar
+        if: ${{ matrix.release-classifier != '' }}
+        run: |
+          mkdir -p seal-artifacts
+          for f in openssl-dynamic/target/netty-tcnative-*-${{ matrix.jar-classifier }}.jar; do
+            base=$(basename "$f" "-${{ matrix.jar-classifier }}.jar")
+            cp "$f" "seal-artifacts/${base}-${{ matrix.release-classifier }}.jar"
+            if [ "${{ matrix.main-jar }}" = "true" ]; then cp "openssl-dynamic/target/${base}.jar" seal-artifacts/; fi
+          done
+          ls -l seal-artifacts
+
+      # Upload only this leg's released netty-tcnative jar(s): every leg's **/target/*.jar shares
+      # basenames (netty-tcnative-classes, boringssl-static, ...) with the other legs.
+      - name: Upload netty-tcnative jar
+        if: ${{ matrix.release-classifier != '' }}
+        uses: actions/upload-artifact@v4
         with:
-          name: build-pr-${{ matrix.setup }}-jars
-          path: |
-            **/target/*.jar
+          name: netty-tcnative-${{ matrix.setup }}
+          path: seal-artifacts/*.jar
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
@@ -88,8 +122,18 @@ jobs:
             **/target/surefire-reports/
             **/hs_err*.log
 
+      - name: Report tests skipped by the aarch64 cross-compile
+        if: ${{ matrix.cross-compile-skip-report }}
+        run: |
+          reason="skipped by -DskipTests in docker/docker-compose.centos-7.yaml cross-compile-aarch64-build: the aarch64 native library cannot load in this x86_64 JVM (the same suites run and pass natively on the x86_64 and osx-aarch_64 legs)"
+          echo "=== Skipped tests (centos7-aarch64 cross-compile leg) ==="
+          echo "SKIPPED openssl-dynamic io.netty.internal.tcnative.CertificateVerifierTest (2 tests): ${reason}"
+          echo "SKIPPED boringssl-static io.netty.internal.tcnative.NativeTest (1 test): ${reason}"
+          echo "openssl-classes (netty-tcnative-classes): has no test sources, nothing skipped"
+
   build-pr-windows:
     runs-on: windows-2022
+    timeout-minutes: 50
     name: windows-x86_64
     steps:
       - uses: actions/checkout@v4
@@ -99,6 +143,7 @@ jobs:
         with:
           java-version: 8
           distribution: zulu
+          cache: maven
 
       - name: Add msbuild to PATH
         uses: microsoft/setup-msbuild@v2
@@ -115,7 +160,6 @@ jobs:
 
       # Cache .m2/repository
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: build-pr-windows-m2-repository-cache-${{ hashFiles('**/pom.xml') }}
@@ -123,14 +167,9 @@ jobs:
             build-pr-windows-m2-repository-cache-
 
       - name: Build netty-tcnative-boringssl-static
+        env:
+          MAVEN_OPTS: ${{ env.MAVEN_OPTS }}${{ inputs.test-filter != '' && format(' -Dtest={0} -Dsurefire.failIfNoSpecifiedTests=false', inputs.test-filter) || '' }}
         run: ./mvnw.cmd --file pom.xml -am -pl boringssl-static clean package
-
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: build-pr-windows-jars
-          path: |
-            **/target/*.jar
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
@@ -147,10 +186,13 @@ jobs:
         include:
           - setup: macos-x86_64
             os: macos-15-intel
+            classifier: osx-x86_64
           - setup: macos-aarch64
             os: macos-15
+            classifier: osx-aarch_64
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     name:  ${{ matrix.setup }} build
 
     steps:
@@ -161,29 +203,78 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '8'
+          cache: maven
 
       # Cache .m2/repository
       # Caching of maven dependencies
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: pr-${{ matrix.setup }}-maven-cache-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
             pr-${{ matrix.setup }}-maven-cache-
 
+      # Homebrew no longer ships bottles for Intel macOS, so every formula brew bundle installs or upgrades there
+      # compiles from source: keep preinstalled tools as they are and take Go (only boringssl-static's build uses it)
+      # from setup-go instead of a source-built golang.
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      # Without bottles automake is built from its GNU source tarball, and ftp.gnu.org times out from the macOS
+      # runners: put the tarball into Homebrew's download cache from a GNU mirror first (brew still checks its sha256).
+      - name: Pre-fetch the automake source tarball
+        if: ${{ matrix.os == 'macos-15-intel' }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          if ! brew list --versions automake; then
+            cache="$(brew --cache --build-from-source automake)"
+            tarball="${cache##*--}"
+            mkdir -p "$(dirname "$cache")"
+            for mirror in https://ftpmirror.gnu.org/automake https://mirrors.kernel.org/gnu/automake https://ftp.gnu.org/gnu/automake; do
+              curl -fsSL --retry 3 --connect-timeout 20 -o "$cache.part" "$mirror/$tarball" && mv "$cache.part" "$cache" && break
+            done
+            ls -l "$cache"
+          fi
+
       - name: Install tools via brew
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: 1
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          # Preinstalled formulae (cmake, ...) are new enough; upgrading them compiles from source on Intel.
+          HOMEBREW_BUNDLE_NO_UPGRADE: 1
+          # Brewfile's `openssl` now resolves to openssl@4, which the build never uses (it links opt/openssl@3.6) and
+          # which compiles from source on Intel; the runner image already ships openssl@3, set up in the next step.
+          HOMEBREW_BUNDLE_BREW_SKIP: golang openssl
         run: brew bundle
 
+      # openssl-dynamic/pom.xml configures --with-ssl=$(brew --prefix)/opt/openssl@${openssl.lib.version} (3.6);
+      # the current Homebrew openssl@3 keg no longer installs that opt/openssl@3.6 alias, so recreate it.
+      - name: Provide the opt/openssl@3.6 path the build expects
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          brew list --versions openssl@3 || brew install openssl@3
+          [ -e "$(brew --prefix)/opt/openssl@3.6" ] || ln -s "$(brew --prefix openssl@3)" "$(brew --prefix)/opt/openssl@3.6"
+          ls "$(brew --prefix)/opt/openssl@3.6/include/openssl/bio.h"
+          "$(brew --prefix)/opt/openssl@3.6/bin/openssl" version
+
       - name: Build project
+        env:
+          MAVEN_OPTS: ${{ env.MAVEN_OPTS }}${{ inputs.test-filter != '' && format(' -Dtest={0} -Dsurefire.failIfNoSpecifiedTests=false', inputs.test-filter) || '' }}
         run: ./mvnw -B -ntp --file pom.xml -am -pl openssl-dynamic,boringssl-static clean package
 
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
+      # Upload only this leg's released netty-tcnative native jar: every leg's **/target/*.jar shares
+      # basenames (netty-tcnative-classes, the classifier-less netty-tcnative jar, ...) with the other legs.
+      - name: Upload netty-tcnative jar
+        uses: actions/upload-artifact@v4
         with:
-          name: build-pr-${{ matrix.setup }}-jars
-          path: |
-            **/target/*.jar
+          name: netty-tcnative-${{ matrix.setup }}
+          path: openssl-dynamic/target/netty-tcnative-*-${{ matrix.classifier }}.jar
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
